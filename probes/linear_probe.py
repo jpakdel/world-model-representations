@@ -9,11 +9,10 @@ statistics are fixed at test time) + a 1x1 conv, upsampled bilinearly from the p
            Camera frame, because the dataset stores world-frame normals, and those depend on which way the camera
            faces, which one image cannot show.
 Images are resized to the encoder's input size (bilinear; 128 -> 224 for the ImageNet models, as is for a model trained
-on this dataset at 128) and ImageNet-normalized. Split by room, spread over buildings: about 10% of the rooms are held
-out, one random room from each building in a random order (seed 0; buildings from probes/buildings.json, see
-buildings.py). A room is a room name within one building, so its copies in scenes that share the building (an _int
-house and its _garden twin, a shared restroom) are held out together. (A model pretrained on this dataset has seen the
-test rooms' images, but no labels.) The first run converts the clean set to arrays in probes/cache/ (~3.8 GB).
+on this dataset at 128) and ImageNet-normalized. Split by room, spread over buildings: the test rooms are
+probes/test_rooms.json (split.py: about 10% of the rooms, one random room per building, copies of a room in scenes of
+one building held out together). The pretraining runs on this dataset skip the same rooms. The first run converts the
+clean set to arrays in probes/cache/ (~3.8 GB).
 Features: the encoder is frozen and there is no augmentation, so it runs once per model, over every clean image, and its
 patch tokens go to probes/cache/feat_<model>.npy (float16, which holds the encoder's bf16 outputs exactly). The heads
 train on that file, so later epochs and later runs need no encoder. Sizes: dino_vits16 4.4 GB, dino_vits8 17.5 GB,
@@ -26,7 +25,6 @@ data_generation/branch_lib.py), ijepa/ (the facebookresearch/ijepa code, for its
 Usage: python linear_probe.py <model> [--epochs N]   -> probes/results/<model>.json, <model>_heads.pt
        python linear_probe.py <model> --smoke        2 full-size steps + a 128-image test; no cache, nothing written"""
 import argparse
-import collections
 import json
 import os
 import sys
@@ -40,13 +38,14 @@ from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-sys.path[:0] = [ROOT, os.path.join(ROOT, "data_generation"), os.path.join(ROOT, "ijepa")]  # branch_lib: either place
+sys.path[:0] = [HERE, ROOT, os.path.join(ROOT, "data_generation"), os.path.join(ROOT, "ijepa")]  # branch_lib: either place
 from branch_lib import quat_to_mat
+import split
 import src.models.vision_transformer as vit
 
 DS = os.path.join(ROOT, "dataset")
 CACHE, OUT = os.path.join(HERE, "cache"), os.path.join(HERE, "results")
-BUILDINGS = os.path.join(HERE, "buildings.json")
+SPLIT = os.path.join(HERE, "test_rooms.json")
 MODELS = {  # name: (kind, checkpoint relative to the project folder, patch size, ViT width, input size)
     "dino_vits16": ("dino", "checkpoints/dino_v1/dino_deitsmall16_pretrain.pth", 16, "small", 224),
     "dino_vits8": ("dino", "checkpoints/dino_v1/dino_deitsmall8_pretrain.pth", 8, "small", 224),
@@ -56,12 +55,16 @@ MODELS = {  # name: (kind, checkpoint relative to the project folder, patch size
     "behavior_ijepa_vits8": ("ijepa", "ijepa_logs/behavior_rgb_vits8_ep300/jepa-latest.pth.tar", 8, "small", 128),
     # our DINO run on the same images, compute-matched to it (dino/run_behavior_rgb_vits8_ep97.sh); 0096 = epoch 97 of 97
     "behavior_dino_vits8": ("dino", "dino_logs/behavior_rgb_vits8_ep97/checkpoint0096.pth", 8, "small", 128),
+    # the same two runs without the probe's test rooms (test_rooms.json): I-JEPA 50 epochs, DINO 16 = the same FLOPs
+    "behavior_ijepa_vits8_ep50_split": ("ijepa", "ijepa_logs/behavior_rgb_vits8_ep50_split/jepa-latest.pth.tar", 8,
+                                        "small", 128),
+    "behavior_dino_vits8_ep16_split": ("dino", "dino_logs/behavior_rgb_vits8_ep16_split/checkpoint0015.pth", 8,
+                                       "small", 128),
 }
 # earlier checkpoints of the same I-JEPA run, for a curve over training; jepa-ep<N> holds the state after epoch N - 1
 MODELS.update({f"behavior_ijepa_vits8_ep{n}": ("ijepa", f"ijepa_logs/behavior_rgb_vits8_ep300/jepa-ep{n}.pth.tar", 8,
                                                "small", 128) for n in (50, 100, 150, 200, 250)})
 S = 128  # label maps
-TEST_ROOMS = 0.10
 B, LR, WD = 64, 1e-3, 1e-4
 ENC_CHUNK = 32
 # the GPU is shared with a training job; past ~10.5 GB in use in total, Windows silently spills VRAM to system RAM
@@ -141,22 +144,11 @@ def load_data(smoke):
     if not os.path.exists(os.path.join(CACHE, "index.json")):
         build_cache()
     arrs = {k: np.load(os.path.join(CACHE, f"{k}.npy"), mmap_mode="r") for k in ("rgb", "depth", "normal")}
-    index = json.load(open(os.path.join(CACHE, "index.json")))
-    building = {s: b for b, scenes in json.load(open(BUILDINGS)).items() for s in scenes}
-    room = [(building[r["scene"]], r["room"]) for r in index]
-    left = collections.defaultdict(set)  # building -> room names not yet picked
-    for b, name in room:
-        left[b].add(name)
-    left = {b: sorted(v) for b, v in sorted(left.items())}
-    rng = np.random.RandomState(0)
-    order = [list(left)[i] for i in rng.permutation(len(left))]
-    n, picked = round(TEST_ROOMS * sum(len(v) for v in left.values())), set()
-    while len(picked) < n:  # one room per building, buildings in a random order; around again if there are more rooms
-        for b in order:
-            if left[b] and len(picked) < n:
-                picked.add((b, left[b].pop(rng.randint(len(left[b])))))
-    test = np.array([x in picked for x in room])
-    test_rooms = sorted({f"{r['scene']}/{r['room']}" for r, t in zip(index, test) if t})
+    room = np.array([f"{r['scene']}/{r['room']}" for r in json.load(open(os.path.join(CACHE, "index.json")))])
+    test_rooms = json.load(open(SPLIT))
+    if test_rooms != split.pick(set(room)):
+        sys.exit(f"{SPLIT} does not match buildings.json and the cached image list: run split.py again")
+    test = np.isin(room, test_rooms)
     return arrs, np.nonzero(~test)[0], np.nonzero(test)[0], test_rooms
 
 
