@@ -11,6 +11,7 @@ import numpy as np
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from src.utils.tensors import (
     trunc_normal_,
@@ -135,16 +136,23 @@ class Attention(nn.Module):
         self.proj = nn.Linear(dim, dim)
         self.proj_drop = nn.Dropout(proj_drop)
 
-    def forward(self, x):
+    def forward(self, x, need_weights=False):
         B, N, C = x.shape
         qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4)
         q, k, v = qkv[0], qkv[1], qkv[2]
 
-        attn = (q @ k.transpose(-2, -1)) * self.scale
-        attn = attn.softmax(dim=-1)
-        attn = self.attn_drop(attn)
+        if need_weights:
+            attn = (q @ k.transpose(-2, -1)) * self.scale
+            attn = attn.softmax(dim=-1)
+            attn = self.attn_drop(attn)
+            x = attn @ v
+        else:
+            # -- fused kernel: same math, without materializing the N x N attention matrix
+            attn = None
+            x = F.scaled_dot_product_attention(
+                q, k, v, dropout_p=self.attn_drop.p if self.training else 0., scale=self.scale)
 
-        x = (attn @ v).transpose(1, 2).reshape(B, N, C)
+        x = x.transpose(1, 2).reshape(B, N, C)
         x = self.proj(x)
         x = self.proj_drop(x)
         return x, attn
@@ -163,7 +171,7 @@ class Block(nn.Module):
         self.mlp = MLP(in_features=dim, hidden_features=mlp_hidden_dim, act_layer=act_layer, drop=drop)
 
     def forward(self, x, return_attention=False):
-        y, attn = self.attn(self.norm1(x))
+        y, attn = self.attn(self.norm1(x), need_weights=return_attention)
         if return_attention:
             return attn
         x = x + self.drop_path(y)
@@ -234,11 +242,15 @@ class VisionTransformerPredictor(nn.Module):
         drop_path_rate=0.0,
         norm_layer=nn.LayerNorm,
         init_std=0.02,
+        action_dim=None,
         **kwargs
     ):
         super().__init__()
         self.predictor_embed = nn.Linear(embed_dim, predictor_embed_dim, bias=True)
         self.mask_token = nn.Parameter(torch.zeros(1, 1, predictor_embed_dim))
+        # -- action conditioning: the motion from the context image to the target image, embedded and added to
+        #    every target query (None: single-image I-JEPA)
+        self.action_embed = None if action_dim is None else nn.Linear(action_dim, predictor_embed_dim, bias=True)
         dpr = [x.item() for x in torch.linspace(0, drop_path_rate, depth)]  # stochastic depth decay rule
         # --
         self.predictor_pos_embed = nn.Parameter(torch.zeros(1, num_patches, predictor_embed_dim),
@@ -282,8 +294,9 @@ class VisionTransformerPredictor(nn.Module):
             if m.bias is not None:
                 nn.init.constant_(m.bias, 0)
 
-    def forward(self, x, masks_x, masks):
+    def forward(self, x, masks_x, masks, action=None):
         assert (masks is not None) and (masks_x is not None), 'Cannot run predictor without mask indices'
+        assert (action is not None) == (self.action_embed is not None), 'action given to a predictor without action_dim, or missing'
 
         if not isinstance(masks_x, list):
             masks_x = [masks_x]
@@ -311,6 +324,11 @@ class VisionTransformerPredictor(nn.Module):
         pred_tokens = self.mask_token.repeat(pos_embs.size(0), pos_embs.size(1), 1)
         # --
         pred_tokens += pos_embs
+        if action is not None:
+            # -- the same motion on every query of an image; pred_tokens holds the batch once per target block
+            #    (block by block, images in batch order), so the B actions repeat in that order
+            a = self.action_embed(action)
+            pred_tokens += a.repeat(pred_tokens.size(0) // len(a), 1).unsqueeze(1)
         x = x.repeat(len(masks), 1, 1)
         x = torch.cat([x, pred_tokens], dim=1)
 

@@ -29,7 +29,8 @@ class MaskCollator(object):
         nenc=1,
         npred=2,
         min_keep=4,
-        allow_overlap=False
+        allow_overlap=False,
+        seed=0
     ):
         super(MaskCollator, self).__init__()
         if not isinstance(input_size, tuple):
@@ -44,6 +45,7 @@ class MaskCollator(object):
         self.min_keep = min_keep  # minimum number of patches to keep
         self.allow_overlap = allow_overlap  # whether to allow overlap b/w enc and pred masks
         self._itr_counter = Value('i', -1)  # collator is shared across worker processes
+        self._seed_offset = seed * 10_000_000  # meta.seed: a different series of mask sizes (0 = as before)
 
     def step(self):
         i = self._itr_counter
@@ -124,7 +126,7 @@ class MaskCollator(object):
 
         seed = self.step()
         g = torch.Generator()
-        g.manual_seed(seed)
+        g.manual_seed(self._seed_offset + seed)
         p_size = self._sample_block_size(
             generator=g,
             scale=self.pred_mask_scale,

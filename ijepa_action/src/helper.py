@@ -71,7 +71,8 @@ def init_model(
     model_name='vit_base',
     crop_size=224,
     pred_depth=6,
-    pred_emb_dim=384
+    pred_emb_dim=384,
+    action_dim=None
 ):
     encoder = vit.__dict__[model_name](
         img_size=[crop_size],
@@ -81,7 +82,8 @@ def init_model(
         embed_dim=encoder.embed_dim,
         predictor_embed_dim=pred_emb_dim,
         depth=pred_depth,
-        num_heads=encoder.num_heads)
+        num_heads=encoder.num_heads,
+        action_dim=action_dim)
 
     def init_weights(m):
         if isinstance(m, torch.nn.Linear):
