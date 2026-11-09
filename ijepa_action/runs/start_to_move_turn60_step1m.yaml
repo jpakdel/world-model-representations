@@ -1,0 +1,16 @@
+# Training set for one action-conditioned I-JEPA run; make_run_pairs.py turns this file plus the seed into the
+# exact list of examples. This run:
+# - every training image once alone with no action (same image, motion 0): 26,673;
+# - every anchor's start view (the context, a neutral view) paired with each of its own move images (the target)
+#   whose single move is inside the caps: turn or look at most 60 deg, step at most 1 m; no multi-move pairs;
+# - all of them, each once, shuffled together.
+pairing: start_to_move
+dataset: A:/World-Model-Representation-Learning/WM-RepresentationLearning/dataset
+exclude_rooms: A:/World-Model-Representation-Learning/WM-RepresentationLearning/probes/test_rooms.json  # probe test rooms
+seed: 0
+same_image: all                 # every training image once alone, motion 0
+caps:
+  turn_deg: 60                  # |turn| at most
+  look_deg: 60                  # |look| at most
+  distance_m: 1.0               # step length at most
+action_scale: [60, 60, 1.0, 1.0, 0.4]  # the training divides turn, look, forward, lateral, height by these (as before)

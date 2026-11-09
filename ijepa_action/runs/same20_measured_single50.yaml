@@ -1,0 +1,29 @@
+# Training set for one action-conditioned I-JEPA run; make_run_pairs.py turns this file plus the seed into the
+# exact list of examples, every one different. This run:
+# - 20% of examples are the same image twice, with motion 0;
+# - the rest are pairs, chosen on measurements from the labels (measure_pairs.py): at least half of the after
+#   image seen, or at least 20% seen with new objects covering at most 10% of the after image;
+#   spread evenly over the seen bins below; the direction of a pair follows the seen share (no 50/50 flip);
+# - half single movements (pure rotation or pure translation, 50/50), half turn + movement;
+# - camera distance at most 1 m.
+dataset: A:/World-Model-Representation-Learning/WM-RepresentationLearning/dataset
+exclude_rooms: A:/World-Model-Representation-Learning/WM-RepresentationLearning/probes/test_rooms.json  # probe test rooms
+seed: 0
+magnitude: 1                    # examples = magnitude x base_samples, all different
+base_samples: 26673             # training images of the single-image baseline: magnitude 1 = as many examples
+same_image: 0.2                 # share of the examples: before = after, motion 0
+caps:
+  distance_m: 1.0               # camera distance, height included
+measured:
+  file: pairs/pair_measurements.npz
+  keep_if_seen: 0.5             # keep if at least this share of the after image was seen
+  or_if_seen: 0.2               # ... or at least this much was seen
+  and_new_objects_at_most: 0.1  #     and new objects cover at most this share of the after image
+  bins: [0.2, 0.5, 0.75, 1.0]   # measured seen share; each bin gets an equal share
+kinds:                          # shares of the pair examples
+  single: 0.5                   # a pure rotation or a pure translation
+  mixed: 0.5                    # turn + movement
+single_split:                   # inside the single movements
+  rotation: 0.5
+  translation: 0.5
+action_scale: [60, 60, 1.0, 1.0, 0.4]  # the training divides turn, look, forward, lateral, height by these (as before)

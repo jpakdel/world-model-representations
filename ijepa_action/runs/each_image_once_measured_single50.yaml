@@ -1,0 +1,30 @@
+# Training set for one action-conditioned I-JEPA run; make_run_pairs.py turns this file plus the seed into the
+# exact list of examples. The 25-epoch run (each_image_once_rot60_dist1_fb_single50.yaml) recreated with the new
+# measured rule:
+# - every training image twice: once alone with no action (same image, motion 0), and once as the before image of one
+#   action pair -> 2 x 26,673 = 53,346 examples, shuffled together;
+# - pairs chosen on measurements from the labels (measure_pairs.py): at least half of the after image seen in the
+#   before image, or at least 20% seen with new objects covering at most 10% of the after image; spread evenly over
+#   the measured seen bins below; the direction follows the measurement (no 50/50 flip);
+# - half single movements (pure rotation or pure translation, 50/50), half turn + movement;
+# - camera distance at most 1 m. These are targets: an image with no pair passing the rule gets its measured partner
+#   with the highest seen share.
+pairing: each_image_once
+dataset: A:/World-Model-Representation-Learning/WM-RepresentationLearning/dataset
+exclude_rooms: A:/World-Model-Representation-Learning/WM-RepresentationLearning/probes/test_rooms.json  # probe test rooms
+seed: 0
+caps:
+  distance_m: 1.0               # camera distance, height included
+measured:
+  file: pairs/pair_measurements.npz
+  keep_if_seen: 0.5             # keep if at least this share of the after image was seen
+  or_if_seen: 0.2               # ... or at least this much was seen
+  and_new_objects_at_most: 0.1  #     and new objects cover at most this share of the after image
+  bins: [0.2, 0.5, 0.75, 1.0]   # measured seen share; each bin gets an equal share
+kinds:                          # shares of the pair examples
+  single: 0.5                   # a pure rotation or a pure translation
+  mixed: 0.5                    # turn + movement
+single_split:                   # inside the single movements
+  rotation: 0.5
+  translation: 0.5
+action_scale: [60, 60, 1.0, 1.0, 0.4]  # the training divides turn, look, forward, lateral, height by these (as before)

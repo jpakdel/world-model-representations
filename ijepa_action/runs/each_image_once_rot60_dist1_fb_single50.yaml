@@ -1,0 +1,26 @@
+# Training set for one action-conditioned I-JEPA run; make_run_pairs.py turns this file plus the seed into the
+# exact list of examples. This run:
+# - every training image twice: once alone with no action (same image, motion 0), and once as the before image of one
+#   action pair -> 2 x 26,673 = 53,346 examples, shuffled together;
+# - the pairs come as close as they can to the same rules as same20_rot60_dist1_fb_single50.yaml: half single movements,
+#   half turn + movement; turn and look each up to 60 deg and together up to 90 deg, camera distance up to 1 m, spread
+#   evenly over the bins below; forward and backward 50/50. These shares are targets, not requirements: an image with
+#   no partner inside the caps gets the partner closest to them.
+pairing: each_image_once
+dataset: A:/World-Model-Representation-Learning/WM-RepresentationLearning/dataset
+exclude_rooms: A:/World-Model-Representation-Learning/WM-RepresentationLearning/probes/test_rooms.json  # probe test rooms
+seed: 0
+backward: 0.5                   # share of the pair examples that run after -> before
+caps:
+  turn_deg: 60                  # |turn| at most
+  look_deg: 60                  # |look| at most
+  rotation_deg: 90              # |turn| + |look| at most
+  distance_m: 1.0               # camera distance, height included
+kinds:                          # shares of the pair examples
+  single: 0.5                   # a pure rotation or a pure translation
+  mixed: 0.5                    # turn + movement
+single_split:                   # inside the single movements
+  rotation: 0.5
+  translation: 0.5
+rotation_bins: [0, 15, 30, 45, 60, 75, 90]  # deg of |turn| + |look|; each bin gets an equal share
+distance_bins: [0, 0.25, 0.5, 0.75, 1.0]    # m; each bin gets an equal share
