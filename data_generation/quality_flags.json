@@ -1,0 +1,81 @@
+{
+ "note": "Excluded from the clean set but kept on disk. brightness_spread = p95-p05 of the per-pixel view/START brightness ratio on surfaces both views see (validator metric), gate 0.10. 'rooms': noise spread over the room (whole room excluded). 'anchors': one anchor's START offset drives the room over the gate (that anchor's 17 images excluded, the rest of the room kept). Cause: path-tracing noise in dark rooms lit by small lamps that neither 64 spp nor harder firefly clamping removed.",
+ "rooms": {
+  "hall_glass_ceiling/bathroom_0": {
+   "brightness_spread": 0.39,
+   "reason": "render noise (dark room, small lamps)"
+  },
+  "office_cubicles_left/bathroom_0": {
+   "brightness_spread": 0.274,
+   "reason": "render noise (dark room, glossy floor, small lamps)"
+  },
+  "restaurant_urban/bar_0": {
+   "brightness_spread": 0.118,
+   "reason": "render noise (dark venue, small pendant lamps, glossy floor)"
+  },
+  "restaurant_urban/bathroom_0": {
+   "brightness_spread": 0.207,
+   "reason": "render noise (dark venue, small pendant lamps, glossy floor)"
+  },
+  "restaurant_urban/dining_room_0": {
+   "brightness_spread": 0.143,
+   "reason": "render noise (dark venue, small pendant lamps, glossy floor)"
+  },
+  "hotel_gym_spa/bathroom_0": {
+   "brightness_spread": 0.112,
+   "reason": "render noise, borderline (0.113 on views sharing >= 3000 px)"
+  },
+  "hotel_gym_spa/gym_0": {
+   "brightness_spread": 0.108,
+   "reason": "render noise, borderline (0.105 on views sharing >= 3000 px)"
+  },
+  "office_cubicles_right/bathroom_0": {
+   "brightness_spread": 0.273,
+   "reason": "render noise (dark room, glossy floor)"
+  },
+  "office_cubicles_right/corridor_0": {
+   "brightness_spread": 0.118,
+   "reason": "render noise (0.126 on views sharing >= 3000 px)"
+  },
+  "office_cubicles_right/private_office_3": {
+   "brightness_spread": 0.125,
+   "reason": "render noise; single dark anchor (START mean 38)"
+  },
+  "grocery_store_asian/bathroom_0": {
+   "brightness_spread": 0.273,
+   "reason": "render noise (dark room, glossy floor); 0.217 without its worst anchor"
+  },
+  "office_vendor_machine/bathroom_0": {
+   "brightness_spread": 0.358,
+   "reason": "render noise (dark room); START offsets 0.95-1.28 over several anchors"
+  }
+ },
+ "anchors": {
+  "office_large/lobby_0/office_large__x-1597_y-0477_z132_yaw315_p-10": {
+   "room_spread": 0.133,
+   "room_spread_without": 0.074,
+   "reason": "START 11% darker than its views"
+  },
+  "school_computer_lab_and_infirmary/corridor_1/school_computer_lab_and_infirmary__x-1616_y-0016_z123_yaw072_p-05": {
+   "room_spread": 0.109,
+   "room_spread_without": 0.097,
+   "reason": "START offset"
+  },
+  "house_single_floor/sauna_0/house_single_floor__x-0765_y+0255_z133_yaw124_p-11": {
+   "room_spread": 0.135,
+   "room_spread_without": 0.059,
+   "reason": "START 10% darker than its views (per-pose noise)"
+  }
+ },
+ "kept_borderline": {
+  "office_cubicles_left/corridor_0": {
+   "brightness_spread": 0.103,
+   "spread_views_with_3000_shared_px": 0.062,
+   "reason": "over the gate only through two small-overlap look-downs of a dark floor; no START offset -> kept"
+  }
+ },
+ "kept_notes": {
+  "restaurant_asian/dining_room_0": "kept (passes all checks, spread 0.089) but very dark: START mean brightness ~19/255, 4 anchors",
+  "Merom_0_garden/sauna_0": "kept; the floor plan's 'sauna' region covers outdoor garden/deck space (scene annotation quirk)"
+ }
+}
