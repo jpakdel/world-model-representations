@@ -21,7 +21,8 @@ GPU: the card is shared with a training job (up to ~7 GB), and a second process 
 even when memory is not short. This process caps its allocator at MAX_GPU_GB, runs the encoder in chunks of ENC_CHUNK
 images, and refuses to start without that much free memory plus headroom.
 Layout: the folder above this one holds dataset/ (the rendered data, not in the repository), branch_lib.py (or
-data_generation/branch_lib.py), ijepa/ (the facebookresearch/ijepa code, for its ViT) and the checkpoints in MODELS.
+data_generation/branch_lib.py), ijepa/ (the facebookresearch/ijepa code, for its ViT; without it, ijepa_action/, whose
+encoder ViT is the same code) and the checkpoints in MODELS.
 Usage: python linear_probe.py <model> [--epochs N]   -> probes/results/<model>.json, <model>_heads.pt
        python linear_probe.py <model> --smoke        2 full-size steps + a 128-image test; no cache, nothing written"""
 import argparse
@@ -38,7 +39,8 @@ from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-sys.path[:0] = [HERE, ROOT, os.path.join(ROOT, "data_generation"), os.path.join(ROOT, "ijepa")]  # branch_lib: either place
+sys.path[:0] = [HERE, ROOT, os.path.join(ROOT, "data_generation"), os.path.join(ROOT, "ijepa"),  # branch_lib: either place
+                os.path.join(ROOT, "ijepa_action")]  # src: ijepa/ first; the repository has only ijepa_action/
 from branch_lib import quat_to_mat
 import split
 import src.models.vision_transformer as vit
@@ -60,10 +62,224 @@ MODELS = {  # name: (kind, checkpoint relative to the project folder, patch size
                                         "small", 128),
     "behavior_dino_vits8_ep16_split": ("dino", "dino_logs/behavior_rgb_vits8_ep16_split/checkpoint0015.pth", 8,
                                        "small", 128),
+    # the action-conditioned I-JEPA (ijepa_action/configs/behavior_pairs_vits8_ep50_split.yaml): the 50-epoch run
+    # above plus the action embedding and before/after pairs from ijepa_action/runs/same20_rot60_dist1_fb_single50.yaml
+    "behavior_ijepa_action_vits8_ep50_split": ("ijepa", "ijepa_logs/behavior_pairs_vits8_ep50_split/jepa-latest.pth.tar",
+                                               8, "small", 128),
+    # the same with every image once alone (no action) and once as the before image of one pair, 25 epochs = the same
+    # steps (ijepa_action/configs/behavior_pairs_each_image_vits8_ep25_split.yaml)
+    "behavior_ijepa_action_each_image_vits8_ep25_split": (
+        "ijepa", "ijepa_logs/behavior_pairs_each_image_vits8_ep25_split/jepa-latest.pth.tar", 8, "small", 128),
+    # the same, with the pairs chosen on the measured rule (ijepa_action/runs/each_image_once_measured_single50.yaml)
+    "behavior_ijepa_action_each_image_measured_vits8_ep25_split": (
+        "ijepa", "ijepa_logs/behavior_pairs_each_image_measured_vits8_ep25_split/jepa-latest.pth.tar", 8, "small", 128),
+    # every image once alone + every anchor's start paired with its own single moves (<= 60 deg, <= 1 m), 29 epochs
+    # (ijepa_action/configs/behavior_pairs_start_to_move_vits8_ep29_split.yaml)
+    "behavior_ijepa_action_start_to_move_vits8_ep29_split": (
+        "ijepa", "ijepa_logs/behavior_pairs_start_to_move_vits8_ep29_split/jepa-latest.pth.tar", 8, "small", 128),
+    # the same two set-ups with twice the epochs / FLOPs: the start-to-move run (58 epochs) and the single-image run
+    # (100 epochs; ijepa/configs/behavior_rgb_vits8_ep100_split.yaml)
+    "behavior_ijepa_action_start_to_move_vits8_ep58_split": (
+        "ijepa", "ijepa_logs/behavior_pairs_start_to_move_vits8_ep58_split/jepa-latest.pth.tar", 8, "small", 128),
+    "behavior_ijepa_vits8_ep100_split": ("ijepa", "ijepa_logs/behavior_rgb_vits8_ep100_split/jepa-latest.pth.tar", 8,
+                                         "small", 128),
 }
+# overnight queue 2026-11-05 (ijepa_action/configs/behavior_pairs_<name>.yaml): perfect 26 / 52 = every base image as
+# the context once / twice with its lowest-k partner(s) (ijepa_action/make_perfect_sets.py); init50 = continued from the
+# single-image 50-epoch run; perfect 52 "ep25" / "ep50" = the owner's 50 / 100 epochs at 1x / 2x compute
+MODELS.update({f"behavior_ijepa_action_{n}_vits8_{e}_split": (
+    "ijepa", f"ijepa_logs/behavior_pairs_{n}_vits8_{e}_split/jepa-latest.pth.tar", 8, "small", 128)
+    for n, e in (("perfect26_init50", "ep50"), ("start_to_move_init50", "ep29"), ("perfect26", "ep50"),
+                 ("perfect52", "ep25"), ("perfect26", "ep100"), ("perfect52", "ep50"))})
 # earlier checkpoints of the same I-JEPA run, for a curve over training; jepa-ep<N> holds the state after epoch N - 1
 MODELS.update({f"behavior_ijepa_vits8_ep{n}": ("ijepa", f"ijepa_logs/behavior_rgb_vits8_ep300/jepa-ep{n}.pth.tar", 8,
                                                "small", 128) for n in (50, 100, 150, 200, 250)})
+# owner's run list 2026-11-06, lists B and C (STATUS.md section 5; ijepa_action/configs/behavior_pairs_<name>.yaml):
+# continuations named by their stages in training cycles: img = single image, s2m = the 29-ep run's data (base images
+# + safe pairs), p26 / p52 = perfect 26 / 52; e.g. chain_imgc1_s2mc1_p26c2 = queue run 2, then perfect 26 for 2 cycles
+MODELS.update({f"behavior_ijepa_action_{n}_vits8_split": (
+    "ijepa", f"ijepa_logs/behavior_pairs_{n}_vits8_split/jepa-latest.pth.tar", 8, "small", 128)
+    for n in ("chain_imgc1_p26c1_p52c2", "chain_imgc1_s2mc1_p26c2", "chain_imgc1_s2mc1_p26c1",
+              "chain_imgc1_s2mc1_p26c1_p52c1", "chain_imgc2_s2mc2", "chain_imgc2_s2mc2_p26c2", "chain_imgc2_p26c2",
+              "chain_imgc2_p26c2_p52c2")})
+# halfway checkpoints of two 2x runs (jepa-ep50 = after 49 of 100 epochs, before the LR has decayed), to compare with
+# the separately trained 50-epoch runs: is a mid-run checkpoint the same as a shorter run?
+MODELS.update({
+    "behavior_ijepa_vits8_ep100_split_at49": (
+        "ijepa", "ijepa_logs/behavior_rgb_vits8_ep100_split/jepa-ep50.pth.tar", 8, "small", 128),
+    "behavior_ijepa_action_perfect26_vits8_ep100_split_at49": (
+        "ijepa", "ijepa_logs/behavior_pairs_perfect26_vits8_ep100_split/jepa-ep50.pth.tar", 8, "small", 128),
+})
+# owner's 6-cycle runs on NYU HPC (hpc/README.md, hpc/configs/): single-image 300 ep, perfect 52 x 150 passes, base images
+# + perfect 26 x 150 ep. jepa-target.pth.tar = {'target_encoder', 'epoch'} cut from the final jepa-latest on the cluster
+MODELS.update({
+    "behavior_ijepa_vits8_ep300_split": (
+        "ijepa", "ijepa_logs/behavior_rgb_vits8_ep300_split/jepa-target.pth.tar", 8, "small", 128),
+    "behavior_ijepa_action_perfect52_vits8_ep150_split": (
+        "ijepa", "ijepa_logs/behavior_pairs_perfect52_vits8_ep150_split/jepa-target.pth.tar", 8, "small", 128),
+    "behavior_ijepa_action_base_perfect26_vits8_ep150_split": (
+        "ijepa", "ijepa_logs/behavior_pairs_base_perfect26_vits8_ep150_split/jepa-target.pth.tar", 8, "small", 128),
+    # same_26 + multi_52 6 (100 ep), and the same with motion zeroed (data.zero_action)
+    "behavior_ijepa_action_base_perfect52_vits8_ep100_split": (
+        "ijepa", "ijepa_logs/behavior_pairs_base_perfect52_vits8_ep100_split/jepa-target.pth.tar", 8, "small", 128),
+    "behavior_ijepa_action_base_perfect52_zeromotion_vits8_ep100_split": (
+        "ijepa", "ijepa_logs/behavior_pairs_base_perfect52_zeromotion_vits8_ep100_split/jepa-target.pth.tar", 8, "small",
+        128),
+    # owner's 2026-11-08 HPC runs, 6 cycles from scratch: balanced104 6 (75 ep) and balanced267 6 (30 ep), each also
+    # with motion zeroed (data.zero_action); configs in hpc/configs/
+    "behavior_ijepa_action_balanced104_vits8_ep75_split": (
+        "ijepa", "ijepa_logs/behavior_pairs_balanced104_vits8_ep75_split/jepa-target.pth.tar", 8, "small", 128),
+    "behavior_ijepa_action_balanced104_zeromotion_vits8_ep75_split": (
+        "ijepa", "ijepa_logs/behavior_pairs_balanced104_zeromotion_vits8_ep75_split/jepa-target.pth.tar", 8, "small",
+        128),
+    "behavior_ijepa_action_balanced267_vits8_ep30_split": (
+        "ijepa", "ijepa_logs/behavior_pairs_balanced267_vits8_ep30_split/jepa-target.pth.tar", 8, "small", 128),
+    "behavior_ijepa_action_balanced267_zeromotion_vits8_ep30_split": (
+        "ijepa", "ijepa_logs/behavior_pairs_balanced267_zeromotion_vits8_ep30_split/jepa-target.pth.tar", 8, "small",
+        128),
+})
+# owner's queue of nine (2026-11-06; ijepa_action/queue_2026-11-07.sh, configs in ijepa_action/configs/<folder>.yaml).
+# Owner's notation: same_26 = base image set, single_19 = safe pairs, multi_26 = perfect 26; "," = new stage
+MODELS.update({m: ("ijepa", f"ijepa_logs/{f}/jepa-latest.pth.tar", 8, "small", 128) for m, f in (
+    ("behavior_ijepa_chain_imgc1_imgc1_vits8_split", "behavior_rgb_chain_imgc1_imgc1_vits8_split"),  # same_26 1, same_26 1
+    ("behavior_ijepa_action_perfect26_init50_zeromotion_vits8_ep50_split",  # same_26 1, multi_26 1 (motion zeroed)
+     "behavior_pairs_perfect26_init50_zeromotion_vits8_ep50_split"),
+    ("behavior_ijepa_action_perfect26_init50_seed1_vits8_ep50_split",  # same_26 1, multi_26 1 (seed 1)
+     "behavior_pairs_perfect26_init50_seed1_vits8_ep50_split"),
+    ("behavior_ijepa_action_base_perfect26_vits8_ep25_split", "behavior_pairs_base_perfect26_vits8_ep25_split"),  # same_26 + multi_26 1
+    ("behavior_ijepa_action_base_perfect26_vits8_ep50_split", "behavior_pairs_base_perfect26_vits8_ep50_split"),  # same_26 + multi_26 2
+    ("behavior_ijepa_chain_imgc2_imgc2_vits8_split", "behavior_rgb_chain_imgc2_imgc2_vits8_split"),  # same_26 2, same_26 2
+    ("behavior_ijepa_chain_imgc1_imgc1_imgc2_vits8_split",  # same_26 1, same_26 1, same_26 2
+     "behavior_rgb_chain_imgc1_imgc1_imgc2_vits8_split"),
+    ("behavior_ijepa_chain_imgc2_imgc2_imgc2_vits8_split",  # same_26 2, same_26 2, same_26 2
+     "behavior_rgb_chain_imgc2_imgc2_imgc2_vits8_split"),
+    ("behavior_ijepa_action_chain_imgc1_p26c1_s2mc1_vits8_split",  # same_26 1, multi_26 1, same_26 + single_19 1
+     "behavior_pairs_chain_imgc1_p26c1_s2mc1_vits8_split"),
+)})
+# owner's batch after the nine (2026-11-06; ijepa_action/queue_2026-11-07b.sh). Schedule controls, same_26 1 trained
+# with ijepa/ (ijepa/configs/<folder>.yaml), each with one part of the wind-down switched off
+MODELS.update({f"behavior_ijepa_vits8_ep50_split_{t}": (
+    "ijepa", f"ijepa_logs/behavior_rgb_vits8_ep50_split_{t}/jepa-latest.pth.tar", 8, "small", 128)
+    for t in ("flatlr", "flatwdema", "warmup14", "flatall")})
+# motion zeroed (data.zero_action), each a copy of the run it is compared with (ijepa_action/configs/<folder>.yaml)
+MODELS.update({m: ("ijepa", f"ijepa_logs/{f}/jepa-latest.pth.tar", 8, "small", 128) for m, f in (
+    ("behavior_ijepa_action_start_to_move_zeromotion_vits8_ep29_split",  # same_26 + single_19 1 (zeroed)
+     "behavior_pairs_start_to_move_zeromotion_vits8_ep29_split"),
+    ("behavior_ijepa_action_base_perfect26_zeromotion_vits8_ep25_split",  # same_26 + multi_26 1 (zeroed)
+     "behavior_pairs_base_perfect26_zeromotion_vits8_ep25_split"),
+    ("behavior_ijepa_action_perfect52_zeromotion_vits8_ep25_split",  # multi_52 1 (zeroed)
+     "behavior_pairs_perfect52_zeromotion_vits8_ep25_split"),
+    ("behavior_ijepa_action_start_to_move_init50_zeromotion_vits8_ep29_split",  # same_26 1, same_26 + single_19 1 (zeroed)
+     "behavior_pairs_start_to_move_init50_zeromotion_vits8_ep29_split"),
+    ("behavior_ijepa_action_chain_imgc1_s2mc1_p26c1_zeromotion_vits8_split",  # ..., multi_26 1 (zeroed)
+     "behavior_pairs_chain_imgc1_s2mc1_p26c1_zeromotion_vits8_split"),
+    ("behavior_ijepa_action_chain_imgc1_s2mc1_p26c1_p52c1_zeromotion_vits8_split",  # ..., multi_52 1 (zeroed): B3's copy
+     "behavior_pairs_chain_imgc1_s2mc1_p26c1_p52c1_zeromotion_vits8_split"),
+    ("behavior_ijepa_action_chain_imgc1_p26c1_p52c2_zeromotion_vits8_split",  # same_26 1, multi_26 1, multi_52 2 (zeroed)
+     "behavior_pairs_chain_imgc1_p26c1_p52c2_zeromotion_vits8_split"),
+)})
+# owner's run 2026-11-07 (ijepa_action/queue_2026-11-07c.sh): same_26 2, same_26 + multi_26 2, same_26 + multi_52 2;
+# sm26 / sm52 = same_26 + multi_26 / same_26 + multi_52 (runs/pairs/base_perfect26.npz / base_perfect52.npz)
+MODELS.update({f"behavior_ijepa_action_{n}_vits8_split": (
+    "ijepa", f"ijepa_logs/behavior_pairs_{n}_vits8_split/jepa-latest.pth.tar", 8, "small", 128)
+    for n in ("chain_imgc2_sm26c2", "chain_imgc2_sm26c2_sm52c2")})
+# owner's queue 2026-11-08 (ijepa_action/queue_2026-11-08.sh): runs with balanced104 (runs/pairs/balanced104.npz);
+# b104 = balanced104. chain_imgc1_b104c1 = same_26 1, balanced104 1; balanced104_vits8_ep25 = balanced104 2 from scratch
+MODELS.update({f"behavior_ijepa_action_{n}_vits8_split": (
+    "ijepa", f"ijepa_logs/behavior_pairs_{n}_vits8_split/jepa-latest.pth.tar", 8, "small", 128)
+    for n in ("chain_imgc1_s2mc1_p26c1_p52c1_b104c2", "chain_imgc2_s2mc2_b104c2", "chain_imgc2_p26c2_b104c2",
+              "chain_imgc1_b104c1", "chain_imgc1_p26c1_b104c2", "chain_imgc1_s2mc1_b104c2", "chain_imgc2_b104c2")})
+MODELS["behavior_ijepa_action_balanced104_vits8_ep25_split"] = (
+    "ijepa", "ijepa_logs/behavior_pairs_balanced104_vits8_ep25_split/jepa-latest.pth.tar", 8, "small", 128)
+MODELS["behavior_ijepa_action_balanced104_vits8_ep12_split"] = (  # balanced104 1 from scratch
+    "ijepa", "ijepa_logs/behavior_pairs_balanced104_vits8_ep12_split/jepa-latest.pth.tar", 8, "small", 128)
+# owner's request 2026-11-08 (ijepa_action/queue_2026-11-08c.sh): 2 cycles of balanced267 (runs/pairs/balanced267.npz)
+MODELS.update({f"behavior_ijepa_action_{n}_vits8_split": (
+    "ijepa", f"ijepa_logs/behavior_pairs_{n}_vits8_split/jepa-latest.pth.tar", 8, "small", 128)
+    for n in ("chain_imgc1_s2mc1_p26c1_p52c1_b267c2", "chain_imgc2_s2mc2_b267c2")})
+# owner's request 2026-11-08 (ijepa_action/queue_2026-11-08d.sh): more balanced104 / balanced267 runs and stages
+MODELS.update({f"behavior_ijepa_action_{n}_vits8_split": (
+    "ijepa", f"ijepa_logs/behavior_pairs_{n}_vits8_split/jepa-latest.pth.tar", 8, "small", 128)
+    for n in ("chain_imgc1_s2mc1_p26c1_p52c1_b104c1", "chain_imgc1_s2mc1_p26c1_p52c1_b104c1_b267c1",
+              "chain_imgc1_p26c1_p52c1", "chain_imgc1_p26c1_p52c1_b104c1", "chain_imgc1_p26c1_p52c1_b104c1_b267c2",
+              "chain_imgc2_b267c2", "chain_imgc1_s2mc1_b267c2", "chain_imgc2_b104c2_b267c2", "chain_imgc2_p26c2_b267c2")})
+MODELS.update({f"behavior_ijepa_action_balanced267_vits8_ep{e}_split": (  # balanced267 2 / 1 from scratch
+    "ijepa", f"ijepa_logs/behavior_pairs_balanced267_vits8_ep{e}_split/jepa-latest.pth.tar", 8, "small", 128)
+    for e in (10, 5)})
+# owner's request 2026-11-08 ~22:00 (ijepa_action/queue_2026-11-08e.sh)
+MODELS.update({f"behavior_ijepa_action_{n}_vits8_split": (
+    "ijepa", f"ijepa_logs/behavior_pairs_{n}_vits8_split/jepa-latest.pth.tar", 8, "small", 128)
+    for n in ("chain_imgc1_p26c1_b104c1", "chain_imgc1_p26c1_b104c1_b267c1", "chain_imgc1_p52c1")})
+# owner's request 2026-11-09 (ijepa_action/queue_2026-11-09.sh)
+MODELS["behavior_ijepa_action_chain_imgc1_p26c1_b104c2_b267c2_vits8_split"] = (
+    "ijepa", "ijepa_logs/behavior_pairs_chain_imgc1_p26c1_b104c2_b267c2_vits8_split/jepa-latest.pth.tar",
+    8, "small", 128)
+# owner's NYU HPC request 2026-11-09 (hpc/configs/): same-data restarts X 2, X 2 and X 2, X 2, X 2 from the local X 2,
+# X = p26 / p52 / b104 / b267 (multi_26 / multi_52 / balanced104 / balanced267); jepa-target.pth.tar cut on the cluster
+MODELS.update({f"behavior_ijepa_action_{n}_vits8_split": (
+    "ijepa", f"ijepa_logs/behavior_pairs_{n}_vits8_split/jepa-target.pth.tar", 8, "small", 128)
+    for x in ("p26", "p52", "b104", "b267") for n in (f"chain_{x}c2_{x}c2", f"chain_{x}c2_{x}c2_{x}c2")})
+# owner's request 2026-11-09 (ijepa_action/queue_2026-11-09_x4.sh): a fourth same-data stage, X 2, X 2, X 2, X 2, trained
+# locally from each third stage (same_26: local; the others: HPC, cut to jepa-weights.pth.tar)
+MODELS["behavior_ijepa_chain_imgc2_imgc2_imgc2_imgc2_vits8_split"] = (
+    "ijepa", "ijepa_logs/behavior_rgb_chain_imgc2_imgc2_imgc2_imgc2_vits8_split/jepa-latest.pth.tar", 8, "small", 128)
+MODELS.update({f"behavior_ijepa_action_chain_{x}c2_{x}c2_{x}c2_{x}c2_vits8_split": (
+    "ijepa", f"ijepa_logs/behavior_pairs_chain_{x}c2_{x}c2_{x}c2_{x}c2_vits8_split/jepa-latest.pth.tar", 8, "small", 128)
+    for x in ("p26", "p52", "b104", "b267")})
+# owner's request 2026-11-11 (ijepa_action/queue_2026-11-11.sh): same_26 1, multi_26 1, multi_52 1, balanced104 1, then
+# balanced104 1 or balanced267 1
+MODELS.update({f"behavior_ijepa_action_{n}_vits8_split": (
+    "ijepa", f"ijepa_logs/behavior_pairs_{n}_vits8_split/jepa-latest.pth.tar", 8, "small", 128)
+    for n in ("chain_imgc1_p26c1_p52c1_b104c1_b104c1", "chain_imgc1_p26c1_p52c1_b104c1_b267c1")})
+# owner's request 2026-11-11 (ijepa_action/queue_2026-11-11b.sh): same_26 1, same_26 + single_19 1, multi_26 1,
+# multi_52 1, balanced104 2, balanced267 2
+MODELS["behavior_ijepa_action_chain_imgc1_s2mc1_p26c1_p52c1_b104c2_b267c2_vits8_split"] = (
+    "ijepa", "ijepa_logs/behavior_pairs_chain_imgc1_s2mc1_p26c1_p52c1_b104c2_b267c2_vits8_split/jepa-latest.pth.tar",
+    8, "small", 128)
+# owner's request 2026-11-11 (ijepa_action/queue_2026-11-11c.sh): ..., balanced104 2, balanced104 2
+MODELS["behavior_ijepa_action_chain_imgc1_s2mc1_p26c1_p52c1_b104c2_b104c2_vits8_split"] = (
+    "ijepa", "ijepa_logs/behavior_pairs_chain_imgc1_s2mc1_p26c1_p52c1_b104c2_b104c2_vits8_split/jepa-latest.pth.tar",
+    8, "small", 128)
+# owner's request 2026-11-18 (ijepa_action/queue_2026-11-18.sh): same_26 1, same_26 + single_19 1, balanced104 2,
+# balanced267 2
+MODELS["behavior_ijepa_action_chain_imgc1_s2mc1_b104c2_b267c2_vits8_split"] = (
+    "ijepa", "ijepa_logs/behavior_pairs_chain_imgc1_s2mc1_b104c2_b267c2_vits8_split/jepa-latest.pth.tar",
+    8, "small", 128)
+# owner's request 2026-11-19 (ijepa_action/queue_2026-11-19.sh), two 8-cycle ablations:
+# same_26 2, same_26 + single_19 2, balanced104 2, balanced267 2
+MODELS["behavior_ijepa_action_chain_imgc2_s2mc2_b104c2_b267c2_vits8_split"] = (
+    "ijepa", "ijepa_logs/behavior_pairs_chain_imgc2_s2mc2_b104c2_b267c2_vits8_split/jepa-latest.pth.tar",
+    8, "small", 128)
+# same_26 1, same_26 + single_19 1, multi_26 1, balanced104 3 (6-cycle stage of the next one)
+MODELS["behavior_ijepa_action_chain_imgc1_s2mc1_p26c1_b104c3_vits8_split"] = (
+    "ijepa", "ijepa_logs/behavior_pairs_chain_imgc1_s2mc1_p26c1_b104c3_vits8_split/jepa-latest.pth.tar",
+    8, "small", 128)
+# same_26 1, same_26 + single_19 1, multi_26 1, balanced104 3, balanced267 2
+MODELS["behavior_ijepa_action_chain_imgc1_s2mc1_p26c1_b104c3_b267c2_vits8_split"] = (
+    "ijepa", "ijepa_logs/behavior_pairs_chain_imgc1_s2mc1_p26c1_b104c3_b267c2_vits8_split/jepa-latest.pth.tar",
+    8, "small", 128)
+# owner's request 2026-11-19 (ijepa_action/queue_2026-11-19b.sh), 8-cycle ablation 3:
+# same_26 1, same_26 + single_19 1, balanced104 4 (6-cycle stage of the next one)
+MODELS["behavior_ijepa_action_chain_imgc1_s2mc1_b104c4_vits8_split"] = (
+    "ijepa", "ijepa_logs/behavior_pairs_chain_imgc1_s2mc1_b104c4_vits8_split/jepa-latest.pth.tar",
+    8, "small", 128)
+# same_26 1, same_26 + single_19 1, balanced104 4, balanced267 2
+MODELS["behavior_ijepa_action_chain_imgc1_s2mc1_b104c4_b267c2_vits8_split"] = (
+    "ijepa", "ijepa_logs/behavior_pairs_chain_imgc1_s2mc1_b104c4_b267c2_vits8_split/jepa-latest.pth.tar",
+    8, "small", 128)
+# owner's request 2026-11-19 (ijepa_action/queue_2026-11-19c.sh), ablations 4 and 5 (7 cycles each):
+# same_26 1, same_26 + single_19 1, balanced104 2, balanced267 2 with one more same_26 cycle, then with one more
+# same_26 + single_19 cycle; every stage is probed
+for _s in ["imgc2_s2mc1", "imgc2_s2mc1_b104c2", "imgc2_s2mc1_b104c2_b267c2",
+           "imgc1_s2mc2", "imgc1_s2mc2_b104c2", "imgc1_s2mc2_b104c2_b267c2",
+           # 2026-11-19 (queue d): one cycle appended to same_26 1, same_26 + single_19 1, balanced104 2, balanced267 2
+           "imgc1_s2mc1_b104c2_b267c2_imgc1", "imgc1_s2mc1_b104c2_b267c2_s2mc1",
+           # 2026-11-20 (queue e): same_26 + single_19 mixed into every later stage (s2mb104 = same_26 + single_19 +
+           # balanced104, s2mb267 = ... + balanced267, s2mp26 = ... + multi_26)
+           "imgc1_s2mc1_s2mb104c2", "imgc1_s2mc1_s2mb104c2_s2mb267c2",
+           "imgc1_s2mc1_s2mp26c1", "imgc1_s2mc1_s2mp26c1_s2mb104c3", "imgc1_s2mc1_s2mp26c1_s2mb104c3_s2mb267c2"]:
+    MODELS[f"behavior_ijepa_action_chain_{_s}_vits8_split"] = (
+        "ijepa", f"ijepa_logs/behavior_pairs_chain_{_s}_vits8_split/jepa-latest.pth.tar", 8, "small", 128)
 S = 128  # label maps
 B, LR, WD = 64, 1e-3, 1e-4
 ENC_CHUNK = 32
