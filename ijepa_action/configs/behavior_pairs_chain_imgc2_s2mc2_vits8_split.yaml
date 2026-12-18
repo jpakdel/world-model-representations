@@ -1,0 +1,65 @@
+# Owner's run list 2026-11-06, C1, stage 1 (STATUS.md section 5). Same model, masks, LRs, EMA, data and test-room
+# exclusion as behavior_pairs_start_to_move_vits8_ep58_split.yaml, except it starts from
+# the single-image 100-epoch run (2 cycles):
+# encoder, target encoder, predictor and action layer (a single-image start gets a new action layer), with a
+# fresh optimizer and fresh LR / WD / EMA schedules. Then the 29-ep run's data (base images + safe pairs) for 2 cycles (58 ep x 716 = 41,528 steps, warmup 8.14 ep = 5,828 steps).
+# To resume after a crash: set meta.load_checkpoint to true and rerun the same command.
+data:
+  dataset: behavior_pairs
+  pairs_file: A:/World-Model-Representation-Learning/WM-RepresentationLearning/ijepa_action/runs/pairs/start_to_move_turn60_step1m_seed0.npz
+  root_path: A:/World-Model-Representation-Learning/WM-RepresentationLearning/dataset
+  image_folder: null
+  clean_only: true
+  exclude_rooms: A:/World-Model-Representation-Learning/WM-RepresentationLearning/probes/test_rooms.json
+  max_images: null
+  batch_size: 64
+  num_workers: 8
+  pin_mem: true
+  crop_size: 128
+  crop_scale:
+  - 0.3
+  - 1.0
+  color_jitter_strength: 0.0
+  use_color_distortion: false
+  use_gaussian_blur: false
+  use_horizontal_flip: false
+logging:
+  folder: A:/World-Model-Representation-Learning/WM-RepresentationLearning/ijepa_logs/behavior_pairs_chain_imgc2_s2mc2_vits8_split/
+  write_tag: jepa
+mask:
+  allow_overlap: false
+  aspect_ratio:
+  - 0.75
+  - 1.5
+  enc_mask_scale:
+  - 0.85
+  - 1.0
+  min_keep: 10
+  num_enc_masks: 1
+  num_pred_masks: 4
+  patch_size: 8
+  pred_mask_scale:
+  - 0.15
+  - 0.2
+meta:
+  max_gpu_mem_gb: 6.0
+  copy_data: false
+  load_checkpoint: false
+  model_name: vit_small
+  pred_depth: 6
+  pred_emb_dim: 384
+  read_checkpoint: null
+  use_bfloat16: true
+  init_checkpoint: A:/World-Model-Representation-Learning/WM-RepresentationLearning/ijepa_logs/behavior_rgb_vits8_ep100_split/jepa-latest.pth.tar
+optimization:
+  ema:
+  - 0.996
+  - 1.0
+  epochs: 58
+  warmup: 8.14
+  ipe_scale: 1.0
+  start_lr: 6.25e-06
+  lr: 3.125e-05
+  final_lr: 1.0e-06
+  weight_decay: 0.04
+  final_weight_decay: 0.4

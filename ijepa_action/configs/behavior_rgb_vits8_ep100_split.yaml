@@ -1,0 +1,66 @@
+# Run on the BEHAVIOR-1K view dataset, RGB images only, 100 epochs, without the probe's test rooms.
+# Same as behavior_rgb_vits8_ep300.yaml except:
+# - data.exclude_rooms: skip the 16 rooms in probes/test_rooms.json (2,448 images), so the encoder never sees a
+#   probe test room: 26,673 of the 29,121 clean images.
+# - 100 epochs; warmup 14: twice behavior_rgb_vits8_ep50_split.yaml (50 epochs, warmup 7). The LR, weight-decay and
+#   EMA schedules span the whole run.
+# ~63 s/epoch on the RTX 4070 Super, ~1 h 45 min in total. jepa-latest.pth.tar = the state after the last epoch;
+# jepa-ep50 / jepa-ep100.pth.tar are kept too.
+# To resume after a crash: set meta.load_checkpoint to true and rerun the same command.
+data:
+  dataset: behavior_rgb
+  root_path: A:/World-Model-Representation-Learning/WM-RepresentationLearning/dataset
+  image_folder: null
+  clean_only: true
+  exclude_rooms: A:/World-Model-Representation-Learning/WM-RepresentationLearning/probes/test_rooms.json
+  max_images: null
+  batch_size: 64
+  num_workers: 8
+  pin_mem: true
+  crop_size: 128
+  crop_scale:
+  - 0.3
+  - 1.0
+  color_jitter_strength: 0.0
+  use_color_distortion: false
+  use_gaussian_blur: false
+  use_horizontal_flip: false
+logging:
+  folder: A:/World-Model-Representation-Learning/WM-RepresentationLearning/ijepa_logs/behavior_rgb_vits8_ep100_split/
+  write_tag: jepa
+mask:
+  allow_overlap: false
+  aspect_ratio:
+  - 0.75
+  - 1.5
+  enc_mask_scale:
+  - 0.85
+  - 1.0
+  min_keep: 10
+  num_enc_masks: 1
+  num_pred_masks: 4
+  patch_size: 8
+  pred_mask_scale:
+  - 0.15
+  - 0.2
+meta:
+  max_gpu_mem_gb: 6.0
+  copy_data: false
+  load_checkpoint: false
+  model_name: vit_small
+  pred_depth: 6
+  pred_emb_dim: 384
+  read_checkpoint: null
+  use_bfloat16: true
+optimization:
+  ema:
+  - 0.996
+  - 1.0
+  epochs: 100
+  warmup: 14
+  ipe_scale: 1.0
+  start_lr: 6.25e-06
+  lr: 3.125e-05
+  final_lr: 1.0e-06
+  weight_decay: 0.04
+  final_weight_decay: 0.4

@@ -1,0 +1,65 @@
+# Owner's run list 2026-11-06, B3, stage 1 (STATUS.md section 5). Same model, masks, LRs, EMA, data and test-room
+# exclusion as behavior_pairs_perfect26_vits8_ep50_split.yaml, except it starts from
+# queue run 2 (single-image 1 cycle, then the 29-ep run's data 1 cycle):
+# encoder, target encoder, predictor and action layer (a single-image start gets a new action layer), with a
+# fresh optimizer and fresh LR / WD / EMA schedules. Then perfect 26 for 1 cycle (50 ep x 416 = 20,800 steps, warmup 7 ep = 2,912 steps).
+# To resume after a crash: set meta.load_checkpoint to true and rerun the same command.
+data:
+  batch_size: 64
+  clean_only: true
+  color_jitter_strength: 0.0
+  crop_scale:
+  - 0.3
+  - 1.0
+  crop_size: 128
+  dataset: behavior_pairs
+  exclude_rooms: A:/World-Model-Representation-Learning/WM-RepresentationLearning/probes/test_rooms.json
+  image_folder: null
+  max_images: null
+  num_workers: 8
+  pairs_file: A:/World-Model-Representation-Learning/WM-RepresentationLearning/ijepa_action/runs/pairs/perfect26.npz
+  pin_mem: true
+  root_path: A:/World-Model-Representation-Learning/WM-RepresentationLearning/dataset
+  use_color_distortion: false
+  use_gaussian_blur: false
+  use_horizontal_flip: false
+logging:
+  folder: A:/World-Model-Representation-Learning/WM-RepresentationLearning/ijepa_logs/behavior_pairs_chain_imgc1_s2mc1_p26c1_vits8_split/
+  write_tag: jepa
+mask:
+  allow_overlap: false
+  aspect_ratio:
+  - 0.75
+  - 1.5
+  enc_mask_scale:
+  - 0.85
+  - 1.0
+  min_keep: 10
+  num_enc_masks: 1
+  num_pred_masks: 4
+  patch_size: 8
+  pred_mask_scale:
+  - 0.15
+  - 0.2
+meta:
+  copy_data: false
+  load_checkpoint: false
+  max_gpu_mem_gb: 6.0
+  model_name: vit_small
+  pred_depth: 6
+  pred_emb_dim: 384
+  read_checkpoint: null
+  use_bfloat16: true
+  init_checkpoint: A:/World-Model-Representation-Learning/WM-RepresentationLearning/ijepa_logs/behavior_pairs_start_to_move_init50_vits8_ep29_split/jepa-latest.pth.tar
+optimization:
+  ema:
+  - 0.996
+  - 1.0
+  epochs: 50
+  final_lr: 1.0e-06
+  final_weight_decay: 0.4
+  ipe_scale: 1.0
+  lr: 3.125e-05
+  start_lr: 6.25e-06
+  warmup: 7
+  weight_decay: 0.04
