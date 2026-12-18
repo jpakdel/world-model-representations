@@ -30,6 +30,15 @@ Evaluation, on the test-room chains of runs/pairs/wm_eval_test_rooms.npz (wm_eva
    look error), success = within 0.25 m, 10 deg and 10 deg; next to the "do not move" baseline and a check of the
    search (the share of goals where the true motion has a lower energy than the planned one).
 Usage: python wm_train_eval.py --model <probe model name> --steps N [--out ijepa_logs/wm/<name>] [--eval_only]
+Paths only (2026-12-06, for the seed runs, evaluated on NYU HPC): WM_FEAT_DIR is the folder of feat_<model>.npy
+(default probes/cache), WM_HEADS the probe heads file (default probes/results/<model>_heads.pt), WM_CACHE the folder
+of index.json / depth.npy / normal.npy (default probes/cache).
+Staged runs (owner, 2026-12-08: evaluate the same world-model predictor after more and more training):
+--eval_at 9600,19200,28800,38400,48000 --steps 48000 trains one run and evaluates at each step after a 960-step
+learning-rate decay on a copy (train_staged; the 19,200 point has exactly the schedule and batches of a plain
+--steps 19200 run). With --train_only it only saves wm_predictor_<S>.pt / train_<S>.json; --eval_point S then
+evaluates one saved point (results_<S>.json). The larger eval set of wm_eval_set_large.py (fixed chain and goal
+lists) is read when --eval_set points to it.
 """
 import argparse
 import json
@@ -48,7 +57,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 from src.models.vision_transformer import Block, trunc_normal_  # noqa: E402
 
-CACHE = os.path.join(ROOT, 'probes', 'cache')
+CACHE = os.environ.get('WM_CACHE', os.path.join(ROOT, 'probes', 'cache'))  # index.json, depth.npy, normal.npy
 PAIRS = os.path.join(HERE, 'runs', 'pairs')
 S = 128  # label maps
 SUCCESS = {'position_m': 0.25, 'turn_deg': 10.0, 'look_deg': 10.0}
@@ -109,7 +118,7 @@ def cache_rows(paths):
 def load_features(model):
     """the whole probe cache [29,121, 256, 384] float16 into CPU RAM (5.4 GB; on the GPU it would push this 12 GB
     card past its memory next to the training activations and the desktop, and spill)"""
-    return torch.from_numpy(np.load(os.path.join(CACHE, f'feat_{model}.npy')))
+    return torch.from_numpy(np.load(os.path.join(os.environ.get('WM_FEAT_DIR', CACHE), f'feat_{model}.npy')))
 
 
 def gather(feats, idx, device):
@@ -194,6 +203,90 @@ def train(model, feats, rows, act, keep, ptr, child, steps, batch, device, seed,
     return hist, time.time() - t0
 
 
+# ------------------------------------------------------------------------------- staged training (owner, 2026-12-08)
+def index_stream(keep, ptr, child, steps, batch, seed):
+    """the exact draw sequence of batches() (same generator calls), as arrays [steps, batch] of pair / child ids"""
+    gen = np.random.default_rng(seed)
+    n_kids = np.diff(ptr)
+    perm, pos = gen.permutation(len(keep)), 0
+    P, C = np.empty((steps, batch), np.int64), np.empty((steps, batch), np.int64)
+    for t in range(steps):
+        if pos + batch > len(perm):
+            perm, pos = gen.permutation(len(keep)), 0
+        sel = perm[pos:pos + batch]
+        pos += batch
+        P[t] = keep[sel]
+        C[t] = child[ptr[sel] + (gen.random(batch) * n_kids[sel]).astype(np.int64)]
+    return P, C
+
+
+def train_staged(model, feats, rows, act, keep, ptr, child, eval_at, warmup, cooldown, batch, device, seed, log,
+                 on_point, start=7.5e-5, peak=4.25e-4):
+    """one run with evaluations along the way: warmup, then constant learning rate; for each evaluation step S a
+    branch copies the model and optimizer at S - cooldown, decays the learning rate linearly to 0 over the cooldown on
+    the same batches the main run would see, and is evaluated (on_point(S, branch model, history, train seconds)); the
+    main run goes on from S - cooldown at the constant rate. With warmup = cooldown = 960 the branch at 19,200 steps
+    has exactly the schedule and batches of a plain --steps 19200 run (lr_at, batches())."""
+    import copy
+    import queue
+    import threading
+    eval_at = sorted(eval_at)
+    assert eval_at[0] - cooldown >= warmup, 'the first evaluation must come after warmup + cooldown'
+    P, C = index_stream(keep, ptr, child, eval_at[-1], batch, seed)
+
+    def produce(t_from, t_to, q):
+        for t in range(t_from, t_to):
+            p, k = P[t], C[t]
+            z = gather(feats, np.r_[rows[0][p], rows[1][p], rows[1][k]], device)
+            q.put((z[:batch], z[batch:2 * batch], z[2 * batch:], torch.from_numpy(act[p]).to(device),
+                   torch.from_numpy(act[k]).to(device)))
+
+    def run(m, opt, t_from, t_to, lr_fn, tag, hist):
+        q = queue.Queue(maxsize=6)
+        threading.Thread(target=produce, args=(t_from, t_to, q), daemon=True).start()
+        m.train()
+        t0, acc = time.time(), np.zeros(3)
+        for t in range(t_from, t_to):
+            zA, zB, zC, a1, a2 = q.get()
+            for g in opt.param_groups:
+                g['lr'] = lr_fn(t)
+            with torch.autocast('cuda', dtype=torch.bfloat16):
+                out = m(torch.cat([zA, zB]).float(), torch.cat([a1, a2]))
+                pB, pC_tf = out[:batch], out[batch:]
+                pC_ro = m(pB.detach().float(), a2)
+                l_tf = 0.5 * ((pB.float() - zB.float()).abs().mean() + (pC_tf.float() - zC.float()).abs().mean())
+                l_ro = (pC_ro.float() - zC.float()).abs().mean()
+                loss = l_tf + l_ro
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+            acc += [loss.item(), l_tf.item(), l_ro.item()]
+            if (t + 1) % 200 == 0 or t + 1 == t_to:
+                n = 200 if (t + 1) % 200 == 0 else (t + 1) % 200
+                row = {'step': t + 1, 'loss': acc[0] / n, 'teacher_l1': acc[1] / n, 'rollout_l1': acc[2] / n,
+                       'lr': lr_fn(t), 'phase': tag}
+                hist.append(row)
+                acc[:] = 0
+                log(f"[{tag}] step {t + 1}: loss {row['loss']:.4f} (teacher {row['teacher_l1']:.4f}, rollout "
+                    f"{row['rollout_l1']:.4f}), lr {row['lr']:.2e}")
+        return time.time() - t0
+
+    lr_main = lambda t: start + (peak - start) * t / warmup if t < warmup else peak
+    opt = torch.optim.AdamW(model.parameters(), lr=start, weight_decay=0.04)
+    t, main_hist, main_s = 0, [], 0.0
+    for S in eval_at:
+        main_s += run(model, opt, t, S - cooldown, lr_main, 'main', main_hist)
+        t = S - cooldown
+        bm = copy.deepcopy(model)
+        bo = torch.optim.AdamW(bm.parameters(), lr=start, weight_decay=0.04)
+        bo.load_state_dict(copy.deepcopy(opt.state_dict()))
+        b_hist = []
+        b_s = run(bm, bo, S - cooldown, S, lambda u, S=S: peak * (S - u) / cooldown, f'cooldown to {S}', b_hist)
+        on_point(S, bm, main_hist + b_hist, main_s + b_s)
+        del bm, bo
+        torch.cuda.empty_cache()
+
+
 # ----------------------------------------------------------------------------------------------------- evaluation
 def apply_motion(pose, m):
     """pose (x, y, z cm; yaw, pitch deg) [n, 5] + motion (d_yaw, d_pitch, forward, lateral, height in m; make_run_pairs
@@ -228,10 +321,12 @@ class LatentAcc:
 
     def __init__(self):
         self.l1, self.sq, self.n = 0.0, 0.0, 0
+        self.per_item = []  # per-chain mean L1 (saved with --eval_point; does not change the means)
 
     def add(self, pred, true):
         d = pred.float() - true.float()
         self.l1, self.sq, self.n = self.l1 + d.abs().sum().item(), self.sq + (d ** 2).sum().item(), self.n + d.numel()
+        self.per_item += d.abs().mean((1, 2)).tolist()
 
     def result(self):
         return {'l1': self.l1 / self.n, 'mse': self.sq / self.n}
@@ -245,6 +340,7 @@ class DecodeAcc:
         self.absrel, self.rmse, self.d1 = [], [], []
         self.ang, self.npx, self.within = 0.0, 0, np.zeros(3)
         self.hist = torch.zeros(1800, device=device)
+        self.ang_img = []  # per-image mean angle (saved with --eval_point; the reported angle stays pixel-pooled)
 
     @torch.no_grad()
     def add(self, heads, f, gt, n_gt):
@@ -262,6 +358,8 @@ class DecodeAcc:
         self.d1 += (((torch.maximum(p / gg, gg / p) < 1.25).float() * w).sum((1, 2)) / cnt).tolist()
         cos = (F.normalize(heads['normal'](x), dim=1) * F.normalize(n_gt, dim=1)).sum(1)
         a = torch.rad2deg(torch.acos(cos[okn].clamp(-1, 1)))
+        ang_all = torch.rad2deg(torch.acos(cos.clamp(-1, 1))) * okn
+        self.ang_img += (ang_all.sum((1, 2)) / okn.sum((1, 2)).clamp(min=1)).tolist()
         self.ang, self.npx = self.ang + a.sum().item(), self.npx + a.numel()
         self.within += [(a < t).sum().item() for t in (11.25, 22.5, 30)]
         self.hist += torch.histc(a, bins=1800, min=0, max=180)
@@ -314,16 +412,24 @@ def cem(model, z0, goal, horizon, lo, hi, std0, samples, iters, elites, gen):
     return mean, energy(model, z0, goal, mean[:, None])[:, 0]
 
 
-def evaluate(model, heads, feats, ev, scale, act_lo, act_hi, act_std, a, device, log):
+def evaluate(model, heads, feats, ev, scale, act_lo, act_hi, act_std, a, device, log, items_path=None):
     t0 = time.time()
     model.eval()
     rows = cache_rows(ev['images'])
     b, af, m = ev['before'].astype(np.int64), ev['after'].astype(np.int64), ev['action']
-    real, keep, ptr, child = chains(b, af)
-    gen = np.random.default_rng(a.seed)
-    pick = np.sort(gen.choice(len(keep), size=min(a.eval_chains, len(keep)), replace=False))
-    first = real[keep[pick]]
-    second = real[child[ptr[pick] + (gen.random(len(pick)) * np.diff(ptr)[pick]).astype(np.int64)]]
+    if 'chain_first' in ev:  # wm_eval_set_large.py: fixed chains (a seeded subset if --eval_chains is smaller)
+        assert (b != af).all()
+        cf, cs = ev['chain_first'].astype(np.int64), ev['chain_second'].astype(np.int64)
+        pick = (np.arange(len(cf)) if a.eval_chains >= len(cf) else
+                np.sort(np.random.default_rng(a.seed).choice(len(cf), size=a.eval_chains, replace=False)))
+        first, second, n_chains_avail = cf[pick], cs[pick], len(cf)
+    else:
+        real, keep, ptr, child = chains(b, af)
+        gen = np.random.default_rng(a.seed)
+        pick = np.sort(gen.choice(len(keep), size=min(a.eval_chains, len(keep)), replace=False))
+        first = real[keep[pick]]
+        second = real[child[ptr[pick] + (gen.random(len(pick)) * np.diff(ptr)[pick]).astype(np.int64)]]
+        n_chains_avail = len(keep)
     iA, iB, iC = b[first], af[first], af[second]
     f = lambda i: gather(feats, rows[i], device)
     mot = lambda e: torch.from_numpy(m[e] / scale).float().to(device)
@@ -350,7 +456,14 @@ def evaluate(model, heads, feats, ev, scale, act_lo, act_hi, act_std, a, device,
                                'real_target_2_step': (zC, dC, nC), 'copy_start_1_step': (zA, dB, nB),
                                'copy_start_2_step': (zA, dC, nC)}.items():
             dec[k].add(heads, p, d_, n_)
-    res = {'chains': int(len(pick)), 'chains_available': int(len(keep)),
+    items = {'chain_first': first, 'chain_second': second, 'img_A': iA, 'img_B': iB, 'img_C': iC,
+             'room_of_image': np.unique(np.array([str(p).rsplit('/', 1)[0] for p in ev['images']]), return_inverse=True)[1]}
+    for k, v in lat.items():
+        items[f'latent_l1_{k}'] = np.array(v.per_item, np.float32)
+    for k, v in dec.items():
+        items[f'abs_rel_{k}'], items[f'delta1_{k}'] = np.array(v.absrel, np.float32), np.array(v.d1, np.float32)
+        items[f'mean_deg_{k}'] = np.array(v.ang_img, np.float32)
+    res = {'chains': int(len(pick)), 'chains_available': int(n_chains_avail),
            'latent': {k: v.result() for k, v in lat.items()}, 'decoded': {k: v.result() for k, v in dec.items()}}
     log(f"eval latent + decoded on {len(pick):,} chains: {time.time() - t0:.0f} s")
 
@@ -367,28 +480,48 @@ def evaluate(model, heads, feats, ev, scale, act_lo, act_hi, act_std, a, device,
                        & (np.abs(m[e, 4]) <= 0.4))
     plans = {}
     for horizon, goal_idx in ((1, iB), (2, iC)):
-        ok_goal = local(first) & (local(second) if horizon == 2 else True)
-        sel = np.flatnonzero(ok_goal)[:a.plan_goals]
-        n = len(sel)
+        if 'goal1_before' in ev:  # wm_eval_set_large.py: its own goal lists (a seeded subset if --plan_goals is smaller)
+            g1b, g1a, g1m = (ev['goal1_before'].astype(np.int64), ev['goal1_after'].astype(np.int64),
+                             ev['goal1_action'].astype(np.float32))
+            if horizon == 1:
+                st_i, go_i, tm = g1b, g1a, g1m[:, None]
+            else:
+                g2f, g2s = ev['goal2_first'].astype(np.int64), ev['goal2_second'].astype(np.int64)
+                st_i, go_i, tm = g1b[g2f], g1a[g2s], np.stack([g1m[g2f], g1m[g2s]], 1)
+            n_avail = len(st_i)
+            if a.plan_goals < n_avail:
+                gsel = np.sort(np.random.default_rng(a.seed + horizon).choice(n_avail, size=a.plan_goals, replace=False))
+                st_i, go_i, tm = st_i[gsel], go_i[gsel], tm[gsel]
+        else:
+            ok_goal = local(first) & (local(second) if horizon == 2 else True)
+            sel = np.flatnonzero(ok_goal)[:a.plan_goals]
+            st_i, go_i = iA[sel], goal_idx[sel]
+            tm = np.stack([m[first[sel]]] + ([m[second[sel]]] if horizon == 2 else []), 1)
+            n_avail = int(ok_goal.sum())
+        n = len(st_i)
         motions, e_plan, e_true = [], [], []
-        true = (np.stack([m[first[sel]] / scale] + ([m[second[sel]] / scale] if horizon == 2 else []), 1)
-                .reshape(n, -1)).astype(np.float32)
+        true = (tm / scale).reshape(n, -1).astype(np.float32)
         for s0 in range(0, n, a.plan_chunk):
-            sl = sel[s0:s0 + a.plan_chunk]
-            z0, zg = f(iA[sl]), f(goal_idx[sl])
+            z0, zg = f(st_i[s0:s0 + a.plan_chunk]), f(go_i[s0:s0 + a.plan_chunk])
             mu, e = cem(model, z0, zg, horizon, lo, hi, sd, a.cem_samples, a.cem_iters, a.cem_elites, tg)
             motions.append(mu.cpu().numpy())
             e_plan.append(e.cpu().numpy())
             e_true.append(energy(model, z0, zg, torch.from_numpy(true[s0:s0 + a.plan_chunk]).to(device)[:, None])[:, 0]
                           .cpu().numpy())
         mu = np.concatenate(motions).reshape(n, horizon, 5) * scale
-        p = pose[iA[sel]]
+        p = pose[st_i]
         for h in range(horizon):
             p = apply_motion(p, mu[:, h])
-        pos, turn, look, ok = pose_error(p, pose[goal_idx[sel]].astype(np.float64))
+        pos, turn, look, ok = pose_error(p, pose[go_i].astype(np.float64))
         e_true = np.concatenate(e_true)
-        n_avail = int(ok_goal.sum())
-        stay = plan_summary(*pose_error(pose[iA[sel]].astype(np.float64), pose[goal_idx[sel]].astype(np.float64)))
+        stay_err = pose_error(pose[st_i].astype(np.float64), pose[go_i].astype(np.float64))
+        stay = plan_summary(*stay_err)
+        hz = f'h{horizon}_'
+        items.update({hz + 'start_img': st_i, hz + 'goal_img': go_i, hz + 'pos_m': pos.astype(np.float32),
+                      hz + 'turn_deg': turn.astype(np.float32), hz + 'look_deg': look.astype(np.float32),
+                      hz + 'success': ok, hz + 'energy_planned': np.concatenate(e_plan).astype(np.float32),
+                      hz + 'energy_true': e_true.astype(np.float32), hz + 'planned_motion': mu.astype(np.float32),
+                      hz + 'stay_pos_m': stay_err[0].astype(np.float32)})
         plans[f'horizon_{horizon}'] = {**plan_summary(pos, turn, look, ok), 'no_move_baseline': stay,
                                        'local_goals_available': n_avail,
                                        'energy_planned_mean': float(np.concatenate(e_plan).mean()),
@@ -402,6 +535,8 @@ def evaluate(model, heads, feats, ev, scale, act_lo, act_hi, act_std, a, device,
                        'cem': {'samples': a.cem_samples, 'iterations': a.cem_iters, 'elites': a.cem_elites,
                                'energy': 'L1 to the goal features', 'open_loop': True}}
     res['seconds'] = round(time.time() - t0, 1)
+    if items_path:  # per-chain and per-goal values (for error bars and per-room means)
+        np.savez_compressed(items_path, **items)
     return res
 
 
@@ -426,6 +561,17 @@ def main():
     ap.add_argument('--out', default=None)
     ap.add_argument('--time_only', type=int, default=0, help='time this many training steps and stop')
     ap.add_argument('--eval_only', action='store_true', help="evaluate the run's saved wm_predictor.pt again")
+    ap.add_argument('--eval_at', default=None,
+                    help='staged run (train_staged): comma-separated evaluation steps, e.g. 9600,19200,28800,38400,48000; '
+                         '--steps must equal the last; writes results_<S>.json and wm_predictor_<S>.pt per step')
+    ap.add_argument('--warmup', type=int, default=960, help='staged run: warmup steps (960 = 5%% of 19,200)')
+    ap.add_argument('--cooldown', type=int, default=960, help='staged run: decay steps before each evaluation')
+    ap.add_argument('--train_only', action='store_true',
+                    help='staged run: save wm_predictor_<S>.pt and train_<S>.json at each step, evaluate later')
+    ap.add_argument('--eval_point', type=int, default=0,
+                    help='staged run: evaluate the saved wm_predictor_<S>.pt of a --train_only run (S = this step)')
+    ap.add_argument('--result_tag', default='',
+                    help='staged --eval_point: suffix of results_<S><tag>.json / items_<S><tag>.npz (e.g. _oldset)')
     a = ap.parse_args()
     out = a.out or os.path.join(ROOT, 'ijepa_logs', 'wm', a.model)
     os.makedirs(out, exist_ok=True)
@@ -454,6 +600,61 @@ def main():
     log(f"features {tuple(feats.shape)} in RAM, {time.time() - t_start:.0f} s")
     model = WMPredictor().to(device)
     log(f"world-model predictor: {sum(p.numel() for p in model.parameters()) / 1e6:.1f} M parameters")
+    if a.eval_at:  # staged run: evaluate along one training run (train_staged)
+        eval_at = sorted(int(x) for x in a.eval_at.split(','))
+        assert a.steps == eval_at[-1], '--steps must equal the last --eval_at step'
+        heads = nn.ModuleDict({'depth': Probe(384, 1), 'normal': Probe(384, 3)})
+        heads.load_state_dict(torch.load(os.environ.get('WM_HEADS', os.path.join(ROOT, 'probes', 'results',
+                                                                                  f'{a.model}_heads.pt')),
+                                         map_location='cpu'))
+        heads = heads.to(device).eval()
+        ev = dict(np.load(a.eval_set))
+
+        def train_info(S, hist, train_s):
+            return {'model': a.model, 'label': a.label, 'steps': S, 'batch': a.batch, 'eval_set': a.eval_set,
+                    'schedule': {'eval_at': eval_at, 'warmup': a.warmup, 'cooldown': a.cooldown,
+                                 'lr': 'warmup 7.5e-5 -> 4.25e-4, constant; linear decay to 0 over the cooldown'},
+                    'train_pairs_with_child': int(len(keep)), 'train_chains': int(ptr[-1]),
+                    'epochs': round(S * a.batch / len(keep), 2), 'train_minutes_to_here': round(train_s / 60, 2),
+                    'train_history': hist}
+
+        def evaluate_point(S, bm, info):
+            log(f"evaluating at {S} steps")
+            t_ev = time.time()
+            res = evaluate(bm, heads, feats, ev, scale, act_lo, act_hi, act_std, a, device, log,
+                           items_path=os.path.join(out, f'items_{S}{a.result_tag}.npz'))
+            report = {**info, 'eval_set': a.eval_set, 'eval_settings': {
+                          'eval_chains': a.eval_chains, 'plan_goals': a.plan_goals, 'plan_chunk': a.plan_chunk,
+                          'cem': [a.cem_samples, a.cem_iters, a.cem_elites], 'seed': a.seed},
+                      'eval': res, 'eval_minutes': round((time.time() - t_ev) / 60, 2),
+                      'peak_gpu_gb': round(torch.cuda.max_memory_reserved() / 2**30, 2)}
+            with open(os.path.join(out, f'results_{S}{a.result_tag}.json'), 'w') as fh:
+                json.dump(report, fh, indent=1)
+            log(f"RESULT {S} {json.dumps({'decoded_1_step': res['decoded']['1_step']['abs_rel'], 'decoded_2_step': res['decoded']['2_step_rollout']['abs_rel'], 'plan_m': {k: v['position_m_mean'] for k, v in res['planning'].items() if k.startswith('horizon')}})}")
+
+        if a.eval_point:  # evaluate one saved point of a --train_only run
+            S = a.eval_point
+            assert S in eval_at, '--eval_point must be one of --eval_at'
+            model.load_state_dict(torch.load(os.path.join(out, f'wm_predictor_{S}.pt'), map_location=device))
+            info = json.load(open(os.path.join(out, f'train_{S}.json')))
+            assert info['schedule']['eval_at'] == eval_at and info['batch'] == a.batch, 'settings differ from training'
+            evaluate_point(S, model, info)
+        else:
+            def on_point(S, bm, hist, train_s):
+                torch.save(bm.state_dict(), os.path.join(out, f'wm_predictor_{S}.pt'))
+                info = train_info(S, hist, train_s)
+                if a.train_only:
+                    with open(os.path.join(out, f'train_{S}.json.tmp'), 'w') as fh:
+                        json.dump(info, fh, indent=1)
+                    os.replace(os.path.join(out, f'train_{S}.json.tmp'), os.path.join(out, f'train_{S}.json'))
+                    log(f"saved the predictor at {S} steps")
+                else:
+                    evaluate_point(S, bm, info)
+
+            train_staged(model, feats, rows, act, keep, ptr, child, eval_at, a.warmup, a.cooldown, a.batch, device,
+                         a.seed, log, on_point)
+        log(f"total {round((time.time() - t_start) / 60, 2)} min")
+        return
     if a.eval_only:  # re-evaluate the saved world-model predictor of an earlier run with the same settings
         model.load_state_dict(torch.load(os.path.join(out, 'wm_predictor.pt'), map_location=device))
         prev = json.load(open(os.path.join(out, 'results.json')))
@@ -468,7 +669,8 @@ def main():
             return
         torch.save(model.state_dict(), os.path.join(out, 'wm_predictor.pt'))
     heads = nn.ModuleDict({'depth': Probe(384, 1), 'normal': Probe(384, 3)})
-    heads.load_state_dict(torch.load(os.path.join(ROOT, 'probes', 'results', f'{a.model}_heads.pt'), map_location='cpu'))
+    heads_path = os.environ.get('WM_HEADS', os.path.join(ROOT, 'probes', 'results', f'{a.model}_heads.pt'))
+    heads.load_state_dict(torch.load(heads_path, map_location='cpu'))
     heads = heads.to(device).eval()
     ev = dict(np.load(a.eval_set))
     res = evaluate(model, heads, feats, ev, scale, act_lo, act_hi, act_std, a, device, log)
